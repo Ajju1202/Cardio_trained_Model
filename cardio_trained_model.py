@@ -1,8 +1,9 @@
 """Cardiovascular Disease Prediction Pipeline.
 
 Loads patient clinical/lifestyle records, performs reproducible cleaning and
-exploratory data analysis, evaluates five scikit-learn classifiers with zero
-scaling leakage, and scores example patient profiles.
+clinical feature engineering (BMI, pulse pressure), evaluates five regularized
+scikit-learn classifiers without leakage, generates EDA/evaluation visuals,
+and persists the best model bundle and metadata.
 
 Usage:
     python cardio_trained_model.py --data-csv cardio_train.csv
@@ -11,25 +12,31 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from pathlib import Path
 from typing import Any
 
+import joblib
 import matplotlib
 import numpy as np
 import pandas as pd
 import seaborn as sns
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
+    confusion_matrix,
     f1_score,
     precision_score,
     recall_score,
     roc_auc_score,
+    roc_curve,
 )
 from sklearn.model_selection import train_test_split
 from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
@@ -56,7 +63,7 @@ RAW_REQUIRED_COLUMNS: list[str] = [
     TARGET_COL,
 ]
 
-FEATURE_COLUMNS: list[str] = [
+BASE_FEATURE_COLUMNS: list[str] = [
     "age_years",
     "gender",
     "height",
@@ -70,6 +77,12 @@ FEATURE_COLUMNS: list[str] = [
     "active",
 ]
 
+FEATURE_COLUMNS: list[str] = [
+    *BASE_FEATURE_COLUMNS,
+    "bmi",
+    "pulse_pressure",
+]
+
 
 def _get_pyplot(no_show: bool):
     """Import and return pyplot, forcing a non-interactive backend when saving only."""
@@ -78,6 +91,15 @@ def _get_pyplot(no_show: bool):
     import matplotlib.pyplot as plt
 
     return plt
+
+
+def add_clinical_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Add BMI and pulse pressure features safely from height, weight, and blood pressure."""
+    enriched = df.copy()
+    height_m = enriched["height"].where(enriched["height"] > 0) / 100.0
+    enriched["bmi"] = (enriched["weight"] / (height_m**2)).round(2)
+    enriched["pulse_pressure"] = enriched["systolic"] - enriched["diastolic"]
+    return enriched
 
 
 def load_dataset(csv_path: Path = DEFAULT_DATA_CSV) -> pd.DataFrame:
@@ -93,6 +115,10 @@ def load_dataset(csv_path: Path = DEFAULT_DATA_CSV) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Dataset is missing required columns: {missing}")
 
+    target_values = set(df[TARGET_COL].dropna().unique().tolist())
+    if not target_values.issubset({0, 1}) or not target_values:
+        raise ValueError(f"Expected binary target '{TARGET_COL}' in {{0, 1}}, got {sorted(target_values)}")
+
     LOGGER.info("Loaded raw dataset: %d rows, %d cols", *df.shape)
     return df
 
@@ -101,12 +127,12 @@ def preprocess_dataset(
     df: pd.DataFrame,
     drop_invalid_bp: bool = True,
     drop_duplicates: bool = True,
+    drop_invalid_body_metrics: bool = True,
 ) -> pd.DataFrame:
-    """Clean patient records, rename blood pressure columns, and derive age_years.
+    """Clean patient records, rename BP columns, derive clinical features, and drop outliers.
 
-    Fixes the original 'ap_low' typo by renaming 'ap_lo' -> 'diastolic', removes
-    the redundant raw 'age' column (days) once 'age_years' is computed, and
-    optionally filters physically impossible blood pressure readings.
+    Deduplicates before converting raw age (days) to integer age_years so distinct
+    patients sharing the same integer age are preserved.
     """
     cleaned = df.copy()
     if "id" in cleaned.columns:
@@ -133,6 +159,18 @@ def preprocess_dataset(
         cleaned = cleaned.loc[valid_bp].copy()
         LOGGER.info("Removed %d rows with invalid blood pressure readings", dropped_bp)
 
+    if drop_invalid_body_metrics:
+        valid_body = (
+            (cleaned["height"] >= 100)
+            & (cleaned["height"] <= 220)
+            & (cleaned["weight"] >= 30)
+            & (cleaned["weight"] <= 200)
+        )
+        dropped_body = int((~valid_body).sum())
+        cleaned = cleaned.loc[valid_body].copy()
+        LOGGER.info("Removed %d rows with implausible height/weight readings", dropped_body)
+
+    cleaned = add_clinical_features(cleaned)
     cleaned = cleaned.reset_index(drop=True)
     LOGGER.info("Preprocessed dataset shape: %d rows, %d cols", *cleaned.shape)
     return cleaned[[*FEATURE_COLUMNS, TARGET_COL]]
@@ -142,8 +180,8 @@ def split_and_scale(
     df: pd.DataFrame,
     test_size: float = 0.2,
     random_state: int = 42,
-) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray, pd.Series, pd.Series, StandardScaler]:
-    """Split raw data first, then fit StandardScaler strictly on X_train."""
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray, pd.Series, pd.Series, Pipeline]:
+    """Split raw data first, then fit median imputation + StandardScaler strictly on X_train."""
     if not 0.0 < test_size < 1.0:
         raise ValueError(f"test_size must be between 0 and 1, got {test_size}")
 
@@ -159,20 +197,26 @@ def split_and_scale(
         stratify=stratify,
     )
 
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
-    return X_train, X_test, X_train_scaled, X_test_scaled, y_train, y_test, scaler
+    preprocessor = make_pipeline(SimpleImputer(strategy="median"), StandardScaler())
+    X_train_scaled = preprocessor.fit_transform(X_train)
+    X_test_scaled = preprocessor.transform(X_test)
+    return X_train, X_test, X_train_scaled, X_test_scaled, y_train, y_test, preprocessor
 
 
 def build_models(random_state: int = 42) -> dict[str, Any]:
-    """Initialize the five classification models for comparison."""
+    """Initialize the five classification models with regularization for tree models."""
     return {
         "Logistic Regression": LogisticRegression(solver="liblinear", random_state=random_state),
         "K-Nearest Neighbor (KNN)": KNeighborsClassifier(),
-        "Decision Tree": DecisionTreeClassifier(random_state=random_state),
+        "Decision Tree": DecisionTreeClassifier(
+            max_depth=8,
+            min_samples_leaf=10,
+            random_state=random_state,
+        ),
         "Random Forest": RandomForestClassifier(
             n_estimators=100,
+            max_depth=12,
+            min_samples_leaf=5,
             random_state=random_state,
             n_jobs=-1,
         ),
@@ -196,11 +240,15 @@ def train_and_evaluate_models(
     y_test: pd.Series,
     random_state: int = 42,
     svm_max_train: int = 15000,
-) -> tuple[pd.DataFrame, dict[str, Any], str]:
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, tuple[np.ndarray, np.ndarray]], str]:
     """Train all candidate models, compute metrics, and pick the best by ROC-AUC."""
+    if svm_max_train < 0:
+        raise ValueError(f"svm_max_train must be >= 0, got {svm_max_train}")
+
     models = build_models(random_state=random_state)
     has_both_classes = len(np.unique(y_test)) == 2
     results: list[dict[str, Any]] = []
+    outputs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     for name, model in models.items():
         if name == "Support Vector Machine (SVM)" and svm_max_train > 0 and len(X_train_scaled) > svm_max_train:
@@ -218,6 +266,7 @@ def train_and_evaluate_models(
         model.fit(train_X, train_y)
         y_pred = model.predict(X_test_scaled)
         y_score = _score_vector(model, X_test_scaled)
+        outputs[name] = (y_pred, y_score)
 
         results.append(
             {
@@ -235,7 +284,7 @@ def train_and_evaluate_models(
         by=["ROC_AUC", "Accuracy"], ascending=False
     ).reset_index(drop=True)
     best_model_name = str(comparison_df.loc[0, "Model"])
-    return comparison_df, models, best_model_name
+    return comparison_df, models, outputs, best_model_name
 
 
 def generate_eda_plots(df: pd.DataFrame, output_dir: Path, no_show: bool = True) -> tuple[Path, Path]:
@@ -268,7 +317,7 @@ def generate_eda_plots(df: pd.DataFrame, output_dir: Path, no_show: bool = True)
         plt.show()
     plt.close(fig)
 
-    fig, ax = plt.subplots(figsize=(11, 9))
+    fig, ax = plt.subplots(figsize=(12, 10))
     sns.heatmap(df.corr(numeric_only=True), annot=True, fmt=".2f", cmap="coolwarm", linewidths=0.5, ax=ax)
     ax.set_title("Correlation Matrix of Features", fontweight="bold")
     plt.tight_layout()
@@ -280,8 +329,63 @@ def generate_eda_plots(df: pd.DataFrame, output_dir: Path, no_show: bool = True)
     return eda_path, corr_path
 
 
+def generate_evaluation_plots(
+    y_test: pd.Series,
+    model_outputs: dict[str, tuple[np.ndarray, np.ndarray]],
+    best_model_name: str,
+    output_dir: Path,
+    no_show: bool = True,
+) -> tuple[Path, Path]:
+    """Save ROC curve comparison and confusion matrix for the selected best model."""
+    plt = _get_pyplot(no_show)
+    y_arr = np.asarray(y_test)
+    has_both_classes = len(np.unique(y_arr)) == 2
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+    if has_both_classes:
+        for name, (_, scores) in model_outputs.items():
+            fpr, tpr, _ = roc_curve(y_arr, scores)
+            auc = roc_auc_score(y_arr, scores)
+            ax.plot(fpr, tpr, linewidth=2, label=f"{name} (AUC = {auc:.3f})")
+    ax.plot([0, 1], [0, 1], "k--", linewidth=1, label="Random Classifier")
+    ax.set_xlabel("False Positive Rate")
+    ax.set_ylabel("True Positive Rate")
+    ax.set_title("ROC Curves — Cardiovascular Disease Models", fontweight="bold")
+    ax.legend(fontsize=9)
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    roc_path = output_dir / "roc_curves.png"
+    fig.savefig(roc_path, dpi=150, bbox_inches="tight")
+    if not no_show:
+        plt.show()
+    plt.close(fig)
+
+    best_pred, _ = model_outputs[best_model_name]
+    cm = confusion_matrix(y_arr, best_pred, labels=[0, 1])
+    fig, ax = plt.subplots(figsize=(6, 5))
+    sns.heatmap(
+        cm,
+        annot=True,
+        fmt="d",
+        cmap="Blues",
+        xticklabels=["No Disease", "Disease"],
+        yticklabels=["No Disease", "Disease"],
+        ax=ax,
+    )
+    ax.set_title(f"Confusion Matrix — {best_model_name}", fontweight="bold")
+    ax.set_xlabel("Predicted")
+    ax.set_ylabel("Actual")
+    plt.tight_layout()
+    cm_path = output_dir / "best_model_confusion_matrix.png"
+    fig.savefig(cm_path, dpi=150, bbox_inches="tight")
+    if not no_show:
+        plt.show()
+    plt.close(fig)
+    return roc_path, cm_path
+
+
 def build_sample_patients() -> pd.DataFrame:
-    """Return two consistent sample patient profiles matching FEATURE_COLUMNS."""
+    """Return two consistent sample patient profiles."""
     return pd.DataFrame(
         [
             {
@@ -318,12 +422,13 @@ def build_sample_patients() -> pd.DataFrame:
 
 def predict_sample_patients(
     models: dict[str, Any],
-    scaler: StandardScaler,
+    preprocessor: Pipeline,
     patients_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Score sample patient profiles across every trained model."""
-    sample_df = build_sample_patients() if patients_df is None else patients_df
-    scaled = scaler.transform(sample_df[FEATURE_COLUMNS])
+    raw_samples = build_sample_patients() if patients_df is None else patients_df
+    sample_df = add_clinical_features(raw_samples)
+    scaled = preprocessor.transform(sample_df[FEATURE_COLUMNS])
 
     rows: list[dict[str, Any]] = []
     for name, model in models.items():
@@ -353,18 +458,22 @@ def run_pipeline(
     """Run the complete cardiovascular disease modeling and reporting pipeline."""
     output_dir.mkdir(parents=True, exist_ok=True)
     raw_df = load_dataset(data_csv)
-    cleaned_df = preprocess_dataset(raw_df, drop_invalid_bp=drop_invalid_bp)
+    cleaned_df = preprocess_dataset(
+        raw_df,
+        drop_invalid_bp=drop_invalid_bp,
+        drop_invalid_body_metrics=drop_invalid_bp,
+    )
 
     if not skip_plots:
         generate_eda_plots(cleaned_df, output_dir, no_show=no_show)
 
-    _, _, X_train_scaled, X_test_scaled, y_train, y_test, scaler = split_and_scale(
+    _, _, X_train_scaled, X_test_scaled, y_train, y_test, preprocessor = split_and_scale(
         cleaned_df,
         test_size=test_size,
         random_state=random_state,
     )
 
-    comparison_df, models, best_model_name = train_and_evaluate_models(
+    comparison_df, models, model_outputs, best_model_name = train_and_evaluate_models(
         X_train_scaled,
         X_test_scaled,
         y_train,
@@ -375,9 +484,43 @@ def run_pipeline(
     comparison_path = output_dir / "model_comparison.csv"
     comparison_df.to_csv(comparison_path, index=False)
 
-    sample_preds = predict_sample_patients(models, scaler)
+    if not skip_plots:
+        generate_evaluation_plots(
+            y_test, model_outputs, best_model_name, output_dir, no_show=no_show
+        )
+
+    sample_preds = predict_sample_patients(models, preprocessor)
     sample_path = output_dir / "sample_predictions.csv"
     sample_preds.to_csv(sample_path, index=False)
+
+    model_bundle_path = output_dir / "best_model.joblib"
+    joblib.dump(
+        {
+            "model_name": best_model_name,
+            "model": models[best_model_name],
+            "preprocessor": preprocessor,
+            "feature_columns": FEATURE_COLUMNS,
+            "random_state": random_state,
+        },
+        model_bundle_path,
+    )
+
+    best_row = comparison_df.iloc[0].to_dict()
+    metadata = {
+        "rows_raw": len(raw_df),
+        "rows_clean": len(cleaned_df),
+        "features": FEATURE_COLUMNS,
+        "test_size": test_size,
+        "random_state": random_state,
+        "svm_max_train": svm_max_train,
+        "best_model_name": best_model_name,
+        "best_model_metrics": {
+            k: (float(v) if isinstance(v, (int, float, np.floating, np.integer)) else v)
+            for k, v in best_row.items()
+        },
+    }
+    metadata_path = output_dir / "run_metadata.json"
+    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
     LOGGER.info("Model comparison:\n%s", comparison_df.to_string(index=False, float_format="%.4f"))
     LOGGER.info("Best model by ROC-AUC: %s", best_model_name)
@@ -388,6 +531,8 @@ def run_pipeline(
         "comparison": comparison_df,
         "best_model_name": best_model_name,
         "sample_predictions": sample_preds,
+        "model_bundle_path": model_bundle_path,
+        "metadata_path": metadata_path,
         "output_dir": output_dir,
     }
 
@@ -407,8 +552,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=15000,
         help="Max training samples for SVM (0 uses the full training split)",
     )
-    parser.add_argument("--keep-invalid-bp", action="store_true", help="Skip filtering impossible blood pressure rows")
-    parser.add_argument("--skip-plots", action="store_true", help="Skip generating EDA and correlation plots")
+    parser.add_argument(
+        "--keep-invalid-bp",
+        action="store_true",
+        help="Skip filtering impossible blood pressure and height/weight outlier rows",
+    )
+    parser.add_argument("--skip-plots", action="store_true", help="Skip generating PNG plots")
     parser.add_argument("--show", action="store_true", help="Display plot windows interactively")
     return parser
 

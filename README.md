@@ -25,39 +25,40 @@ The semicolon-delimited dataset (`cardio_train.csv`) contains **70,000** patient
 | `active` | Physical activity (`0`: No, `1`: Yes) |
 | `cardio` | Target variable (`0`: No Disease, `1`: Disease) |
 
-### Data Cleaning Performed
+### Data Cleaning & Feature Engineering Performed
 
 1. Drops the non-predictive `id` column.
 2. Removes **24** exact duplicate records *before* rounding age to years (preserving distinct patients who share the same integer age).
 3. Computes `age_years = round(age / 365)` and drops raw `age` to remove collinearity.
 4. Renames `ap_hi` → `systolic` and `ap_lo` → `diastolic`.
-5. Removes **1,289** rows with physically impossible blood pressure readings (`systolic <= 0`, `diastolic <= 0`, `systolic < diastolic`, `systolic > 300`, or `diastolic > 200`), leaving **68,687** clean records. *(Pass `--keep-invalid-bp` to disable filtering.)*
+5. Removes **1,289** rows with physically impossible blood pressure readings (`systolic <= 0`, `diastolic <= 0`, `systolic < diastolic`, `systolic > 300`, or `diastolic > 200`) and **34** rows with implausible height/weight (`height < 100` or `> 220`, `weight < 30` or `> 200`), leaving **68,653** clean records. *(Pass `--keep-invalid-bp` to disable outlier filtering.)*
+6. Derives clinical features **`bmi`** (`weight / (height / 100)^2`) and **`pulse_pressure`** (`systolic - diastolic`).
 
 ---
 
 ## Machine Learning Models Implemented
 
-- Logistic Regression (`solver="liblinear"`)
-- K-Nearest Neighbors (KNN)
-- Decision Tree Classifier
-- Random Forest Classifier (`n_estimators=100`)
-- Support Vector Machine (SVM, bounded to 15,000 training samples by default for runtime; override with `--svm-max-train 0` for the full split)
+- **Random Forest Classifier** (`n_estimators=100, max_depth=12, min_samples_leaf=5`)
+- **Decision Tree Classifier** (`max_depth=8, min_samples_leaf=10`)
+- **Logistic Regression** (`solver="liblinear"`)
+- **Support Vector Machine (SVM)** (bounded to 15,000 training samples by default for runtime; override with `--svm-max-train 0` for the full split)
+- **K-Nearest Neighbors (KNN)**
 
 ---
 
 ## Measured Results
 
-Running `python cardio_trained_model.py` on `cardio_train.csv` (68,687 cleaned rows, stratified 80/20 split, `random_state=42`, `StandardScaler` fit strictly on `X_train`):
+Running `python cardio_trained_model.py` on `cardio_train.csv` (68,653 cleaned rows, 13 features including `bmi` and `pulse_pressure`, stratified 80/20 split, `random_state=42`, median imputation + `StandardScaler` fit strictly on `X_train`):
 
 | Model | Train Samples | Accuracy | Precision | Recall | F1 Score | ROC-AUC |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Logistic Regression** *(best ROC-AUC)* | 54,949 | 0.7261 | 0.7553 | 0.6603 | 0.7046 | **0.7898** |
-| Support Vector Machine (SVM) | 15,000 | **0.7337** | **0.7578** | 0.6785 | **0.7160** | 0.7886 |
-| Random Forest | 54,949 | 0.7024 | 0.7016 | **0.6935** | 0.6975 | 0.7607 |
-| K-Nearest Neighbor (KNN) | 54,949 | 0.6957 | 0.6990 | 0.6763 | 0.6875 | 0.7434 |
-| Decision Tree | 54,949 | 0.6330 | 0.6342 | 0.6100 | 0.6219 | 0.6341 |
+| **Random Forest** *(best ROC-AUC)* | 54,922 | **0.7343** | **0.7614** | 0.6741 | **0.7151** | **0.8002** |
+| Decision Tree | 54,922 | 0.7283 | 0.7430 | **0.6893** | **0.7151** | 0.7914 |
+| Logistic Regression | 54,922 | 0.7259 | 0.7540 | 0.6622 | 0.7051 | 0.7912 |
+| Support Vector Machine (SVM) | 15,000 | 0.7290 | 0.7527 | 0.6737 | 0.7110 | 0.7869 |
+| K-Nearest Neighbor (KNN) | 54,922 | 0.6963 | 0.6993 | 0.6775 | 0.6882 | 0.7449 |
 
-All five models predicted `Low Risk` for the lower-risk sample patient profile and `High Risk` for the higher-risk sample patient profile.
+*(Regularizing the tree models raised Random Forest from `0.7607` → `0.8002` ROC-AUC and Decision Tree from `0.6341` → `0.7914` ROC-AUC compared to the unregularized baseline.)*
 
 ---
 
@@ -77,12 +78,16 @@ pip install -r requirements.txt
 python cardio_trained_model.py
 ```
 
-By default, charts and CSV summaries are saved headlessly to `outputs/`:
+By default, charts, artifacts, and CSV summaries are saved headlessly to `outputs/`:
 
 - `outputs/eda_overview.png`
 - `outputs/correlation_matrix.png`
+- `outputs/roc_curves.png`
+- `outputs/best_model_confusion_matrix.png`
 - `outputs/model_comparison.csv`
 - `outputs/sample_predictions.csv`
+- `outputs/best_model.joblib`
+- `outputs/run_metadata.json`
 
 Optional CLI flags:
 

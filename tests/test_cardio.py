@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -34,7 +36,7 @@ def _make_synthetic_cardio_df(n_rows: int = 80) -> pd.DataFrame:
     return df.sample(frac=1.0, random_state=42).reset_index(drop=True)
 
 
-def test_load_dataset_validates_missing_file_and_columns(tmp_path: Path) -> None:
+def test_load_dataset_validates_missing_file_columns_and_target(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         ctm.load_dataset(tmp_path / "missing.csv")
 
@@ -43,13 +45,21 @@ def test_load_dataset_validates_missing_file_and_columns(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="missing required columns"):
         ctm.load_dataset(bad_csv)
 
+    bad_target_csv = tmp_path / "bad_target.csv"
+    bad_df = _make_synthetic_cardio_df(10)
+    bad_df.loc[0, "cardio"] = 2
+    bad_df.to_csv(bad_target_csv, sep=";", index=False)
+    with pytest.raises(ValueError, match="binary target"):
+        ctm.load_dataset(bad_target_csv)
 
-def test_preprocess_renames_ap_lo_and_filters_invalid_bp() -> None:
+
+def test_preprocess_derives_clinical_features_and_filters_outliers() -> None:
     df = _make_synthetic_cardio_df(20)
-    # Inject invalid blood pressure rows and one duplicate
+    # Inject invalid BP rows, an impossible height row, one duplicate, and one same-year patient.
     df.loc[0, "ap_hi"] = -120
     df.loc[1, "ap_hi"] = 90
     df.loc[1, "ap_lo"] = 140
+    df.loc[4, "height"] = 55
     dup = df.iloc[2].copy()
     dup["id"] = 999
     same_year_patient = df.iloc[3].copy()
@@ -57,30 +67,44 @@ def test_preprocess_renames_ap_lo_and_filters_invalid_bp() -> None:
     same_year_patient["age"] = int(same_year_patient["age"]) + 5
     df = pd.concat([df, pd.DataFrame([dup, same_year_patient])], ignore_index=True)
 
-    cleaned = ctm.preprocess_dataset(df, drop_invalid_bp=True, drop_duplicates=True)
+    cleaned = ctm.preprocess_dataset(
+        df,
+        drop_invalid_bp=True,
+        drop_duplicates=True,
+        drop_invalid_body_metrics=True,
+    )
 
     assert list(cleaned.columns) == [*ctm.FEATURE_COLUMNS, ctm.TARGET_COL]
-    assert "ap_low" not in cleaned.columns
-    assert "ap_lo" not in cleaned.columns
-    assert "id" not in cleaned.columns
-    assert "age" not in cleaned.columns
+    assert "bmi" in cleaned.columns
+    assert "pulse_pressure" in cleaned.columns
     assert (cleaned["systolic"] >= cleaned["diastolic"]).all()
-    assert len(cleaned) == 19
+    assert (cleaned["height"] >= 100).all()
+    assert len(cleaned) == 18
 
 
-def test_split_and_scale_prevents_leakage() -> None:
+def test_split_and_scale_imputes_nans_and_prevents_leakage() -> None:
     cleaned = ctm.preprocess_dataset(_make_synthetic_cardio_df(80))
-    X_train, X_test, X_tr_s, X_te_s, y_train, y_test, scaler = ctm.split_and_scale(
+    cleaned.loc[0, "weight"] = np.nan
+    X_train, X_test, X_tr_s, X_te_s, y_train, y_test, preprocessor = ctm.split_and_scale(
         cleaned, test_size=0.25, random_state=42
     )
 
     assert len(X_train) == 60
     assert len(X_test) == 20
-    assert X_tr_s.shape == (60, len(ctm.FEATURE_COLUMNS))
-    assert X_te_s.shape == (20, len(ctm.FEATURE_COLUMNS))
+    assert not np.isnan(X_tr_s).any()
+    assert not np.isnan(X_te_s).any()
     assert y_train.value_counts().to_dict() == {0: 30, 1: 30}
     assert y_test.value_counts().to_dict() == {0: 10, 1: 10}
-    assert np.allclose(scaler.mean_, X_train.mean().to_numpy())
+    scaler = preprocessor.named_steps["standardscaler"]
+    imputer = preprocessor.named_steps["simpleimputer"]
+    assert np.allclose(scaler.mean_, imputer.transform(X_train).mean(axis=0))
+
+
+def test_train_and_evaluate_rejects_negative_svm_cap() -> None:
+    X = np.zeros((10, len(ctm.FEATURE_COLUMNS)))
+    y = pd.Series([0] * 5 + [1] * 5)
+    with pytest.raises(ValueError, match="svm_max_train"):
+        ctm.train_and_evaluate_models(X, X, y, y, svm_max_train=-1)
 
 
 def test_run_pipeline_end_to_end(tmp_path: Path) -> None:
@@ -106,9 +130,31 @@ def test_run_pipeline_end_to_end(tmp_path: Path) -> None:
     for filename in (
         "eda_overview.png",
         "correlation_matrix.png",
+        "roc_curves.png",
+        "best_model_confusion_matrix.png",
         "model_comparison.csv",
         "sample_predictions.csv",
+        "best_model.joblib",
+        "run_metadata.json",
     ):
         path = output_dir / filename
         assert path.is_file(), f"Missing {filename}"
         assert path.stat().st_size > 0
+
+    bundle = joblib.load(output_dir / "best_model.joblib")
+    assert bundle["model_name"] == result["best_model_name"]
+    assert bundle["feature_columns"] == ctm.FEATURE_COLUMNS
+
+    metadata = json.loads((output_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    assert metadata["best_model_name"] == result["best_model_name"]
+    assert metadata["features"] == ctm.FEATURE_COLUMNS
+
+
+def test_run_pipeline_skip_plots(tmp_path: Path) -> None:
+    csv_path = tmp_path / "cardio_train.csv"
+    output_dir = tmp_path / "outputs_no_plots"
+    _make_synthetic_cardio_df(60).to_csv(csv_path, sep=";", index=False)
+
+    ctm.run_pipeline(data_csv=csv_path, output_dir=output_dir, svm_max_train=0, skip_plots=True)
+    assert (output_dir / "best_model.joblib").is_file()
+    assert not (output_dir / "roc_curves.png").exists()
