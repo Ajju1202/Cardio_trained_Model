@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-This project performs exploratory data analysis (EDA) and compares five scikit-learn classification models to predict cardiovascular disease using patient demographic, clinical, and lifestyle attributes.
+This project performs exploratory data analysis (EDA), compares **six** scikit-learn classification models with leakage-free Stratified K-Fold cross-validation, extracts feature importances, and supports standalone risk scoring from saved model bundles.
 
 ---
 
@@ -27,7 +27,7 @@ The semicolon-delimited dataset (`cardio_train.csv`) contains **70,000** patient
 
 ### Data Cleaning & Feature Engineering Performed
 
-1. Drops the non-predictive `id` column.
+1. Validates non-null binary `cardio` labels (`0`/`1`) and drops the non-predictive `id` column.
 2. Removes **24** exact duplicate records *before* rounding age to years (preserving distinct patients who share the same integer age).
 3. Computes `age_years = round(age / 365)` and drops raw `age` to remove collinearity.
 4. Renames `ap_hi` → `systolic` and `ap_lo` → `diastolic`.
@@ -38,27 +38,29 @@ The semicolon-delimited dataset (`cardio_train.csv`) contains **70,000** patient
 
 ## Machine Learning Models Implemented
 
+- **Hist Gradient Boosting Classifier** (`max_iter=200, max_depth=5, learning_rate=0.05, l2_regularization=1.0`)
 - **Random Forest Classifier** (`n_estimators=100, max_depth=12, min_samples_leaf=5`)
 - **Decision Tree Classifier** (`max_depth=8, min_samples_leaf=10`)
 - **Logistic Regression** (`solver="liblinear"`)
-- **Support Vector Machine (SVM)** (bounded to 15,000 training samples by default for runtime; override with `--svm-max-train 0` for the full split)
+- **Support Vector Machine (SVM)** (bounded to 15,000 training samples by default for runtime; override with `--svm-max-train 0` for the full split; CV skipped when capped)
 - **K-Nearest Neighbors (KNN)**
 
 ---
 
 ## Measured Results
 
-Running `python cardio_trained_model.py` on `cardio_train.csv` (68,653 cleaned rows, 13 features including `bmi` and `pulse_pressure`, stratified 80/20 split, `random_state=42`, median imputation + `StandardScaler` fit strictly on `X_train`):
+Running `python cardio_trained_model.py` on `cardio_train.csv` (68,653 cleaned rows, 13 features including `bmi` and `pulse_pressure`, stratified 80/20 split, 5-fold Stratified CV on `X_train`, `random_state=42`, median imputation + `StandardScaler` fit strictly inside each fold/split):
 
-| Model | Train Samples | Accuracy | Precision | Recall | F1 Score | ROC-AUC |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Random Forest** *(best ROC-AUC)* | 54,922 | **0.7343** | **0.7614** | 0.6741 | **0.7151** | **0.8002** |
-| Decision Tree | 54,922 | 0.7283 | 0.7430 | **0.6893** | **0.7151** | 0.7914 |
-| Logistic Regression | 54,922 | 0.7259 | 0.7540 | 0.6622 | 0.7051 | 0.7912 |
-| Support Vector Machine (SVM) | 15,000 | 0.7290 | 0.7527 | 0.6737 | 0.7110 | 0.7869 |
-| K-Nearest Neighbor (KNN) | 54,922 | 0.6963 | 0.6993 | 0.6775 | 0.6882 | 0.7449 |
+| Model | Train Samples | Accuracy | Precision | Recall | F1 Score | Holdout AUC | 5-Fold CV AUC |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Hist Gradient Boosting** *(selected)* | 54,922 | 0.7336 | 0.7567 | 0.6803 | **0.7165** | **0.8013** | **0.8009 ± 0.0037** |
+| Random Forest | 54,922 | **0.7343** | **0.7614** | 0.6741 | 0.7151 | 0.8002 | 0.7999 ± 0.0037 |
+| Logistic Regression | 54,922 | 0.7259 | 0.7540 | 0.6622 | 0.7051 | 0.7912 | 0.7910 ± 0.0037 |
+| Decision Tree | 54,922 | 0.7283 | 0.7430 | **0.6893** | 0.7151 | 0.7914 | 0.7908 ± 0.0038 |
+| K-Nearest Neighbor (KNN) | 54,922 | 0.6963 | 0.6993 | 0.6775 | 0.6882 | 0.7449 | 0.7445 ± 0.0012 |
+| Support Vector Machine (SVM) | 15,000 | 0.7290 | 0.7527 | 0.6737 | 0.7110 | 0.7869 | — *(capped)* |
 
-*(Regularizing the tree models raised Random Forest from `0.7607` → `0.8002` ROC-AUC and Decision Tree from `0.6341` → `0.7914` ROC-AUC compared to the unregularized baseline.)*
+Top permutation-importance features for the selected `Hist Gradient Boosting` model (`outputs/feature_importance.csv`): `systolic` (`0.1869`), `age_years` (`0.0375`), `cholesterol` (`0.0314`), `bmi` (`0.0022`), `diastolic` (`0.0020`).
 
 ---
 
@@ -72,7 +74,7 @@ cd Cardio_trained_Model
 pip install -r requirements.txt
 ```
 
-### 2. Run the pipeline
+### 2. Run the training pipeline
 
 ```bash
 python cardio_trained_model.py
@@ -84,6 +86,8 @@ By default, charts, artifacts, and CSV summaries are saved headlessly to `output
 - `outputs/correlation_matrix.png`
 - `outputs/roc_curves.png`
 - `outputs/best_model_confusion_matrix.png`
+- `outputs/feature_importance.csv`
+- `outputs/feature_importance.png`
 - `outputs/model_comparison.csv`
 - `outputs/sample_predictions.csv`
 - `outputs/best_model.joblib`
@@ -96,8 +100,19 @@ python cardio_trained_model.py \
   --data-csv cardio_train.csv \
   --output-dir outputs \
   --test-size 0.2 \
+  --cv-folds 5 \
   --random-state 42 \
   --svm-max-train 15000
+```
+
+Score raw or preprocessed patient records using a saved model bundle without retraining:
+
+```bash
+python cardio_trained_model.py \
+  --predict-csv cardio_train.csv \
+  --model-bundle outputs/best_model.joblib \
+  --output-csv outputs/scored_patients.csv \
+  --sep ";"
 ```
 
 Add `--keep-invalid-bp`, `--skip-plots`, or `--show` as needed.
